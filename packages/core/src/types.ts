@@ -20,10 +20,10 @@ export interface CreateNoteInput {
 export interface UpdateNoteInput {
     id: string;
     contentRaw?: string;
-    contentFormatted?: string;
-    title?: string;
-    embedding?: number[];
-    groupId?: string;
+    contentFormatted?: string | null;
+    title?: string | null;
+    embedding?: number[] | null;
+    groupId?: string | null;
 }
 
 export interface SmartCluster {

@@ -8,6 +8,20 @@ import type {
     SmartCluster,
 } from './types';
 
+function parseEmbedding(raw: unknown): number[] | null {
+    if (typeof raw !== 'string') return null;
+    try {
+        const value: unknown = JSON.parse(raw);
+        return Array.isArray(value) && value.length && value.every(Number.isFinite) ? value : null;
+    } catch {
+        return null;
+    }
+}
+
+function magnitude(vector: number[]): number {
+    return Math.sqrt(vector.reduce((sum, value) => sum + value * value, 0));
+}
+
 /**
  * SQLite Storage Adapter
  * Local-first storage using better-sqlite3
@@ -21,13 +35,12 @@ export class SQLiteStorage implements StorageAdapter {
     }
 
     async initialize(): Promise<void> {
-        this.db = new Database(this.dbPath);
-
-        // Enable WAL mode for better concurrent performance
-        this.db.pragma('journal_mode = WAL');
-
-        // Create tables
-        this.db.exec(`
+        if (this.db) return;
+        const db = new Database(this.dbPath);
+        try {
+            db.pragma('foreign_keys = ON');
+            db.pragma('journal_mode = WAL');
+            db.exec(`
       CREATE TABLE IF NOT EXISTS notes (
         id TEXT PRIMARY KEY,
         content_raw TEXT NOT NULL,
@@ -37,7 +50,7 @@ export class SQLiteStorage implements StorageAdapter {
         updated_at TEXT NOT NULL,
         embedding TEXT,
         group_id TEXT,
-        FOREIGN KEY (group_id) REFERENCES clusters(id)
+        FOREIGN KEY (group_id) REFERENCES clusters(id) ON DELETE SET NULL
       );
 
       CREATE TABLE IF NOT EXISTS clusters (
@@ -50,6 +63,11 @@ export class SQLiteStorage implements StorageAdapter {
       CREATE INDEX IF NOT EXISTS idx_notes_created_at ON notes(created_at);
       CREATE INDEX IF NOT EXISTS idx_notes_group_id ON notes(group_id);
     `);
+            this.db = db;
+        } catch (error) {
+            db.close();
+            throw error;
+        }
     }
 
     async close(): Promise<void> {
@@ -74,7 +92,7 @@ export class SQLiteStorage implements StorageAdapter {
             title: row.title as string | null,
             createdAt: new Date(row.created_at as string),
             updatedAt: new Date(row.updated_at as string),
-            embedding: row.embedding ? JSON.parse(row.embedding as string) : null,
+            embedding: parseEmbedding(row.embedding),
             groupId: row.group_id as string | null,
         };
     }
@@ -130,11 +148,6 @@ export class SQLiteStorage implements StorageAdapter {
 
     async updateNote(input: UpdateNoteInput): Promise<Note> {
         const db = this.ensureDb();
-        const existing = await this.getNote(input.id);
-        if (!existing) {
-            throw new Error(`Note not found: ${input.id}`);
-        }
-
         const now = new Date().toISOString();
         const updates: string[] = ['updated_at = ?'];
         const values: (string | null)[] = [now];
@@ -153,7 +166,7 @@ export class SQLiteStorage implements StorageAdapter {
         }
         if (input.embedding !== undefined) {
             updates.push('embedding = ?');
-            values.push(JSON.stringify(input.embedding));
+            values.push(input.embedding === null ? null : JSON.stringify(input.embedding));
         }
         if (input.groupId !== undefined) {
             updates.push('group_id = ?');
@@ -162,11 +175,11 @@ export class SQLiteStorage implements StorageAdapter {
 
         values.push(input.id);
         const stmt = db.prepare(`
-      UPDATE notes SET ${updates.join(', ')} WHERE id = ?
+      UPDATE notes SET ${updates.join(', ')} WHERE id = ? RETURNING *
     `);
-        stmt.run(...values);
-
-        return (await this.getNote(input.id))!;
+        const row = stmt.get(...values) as Record<string, unknown> | undefined;
+        if (!row) throw new Error(`Note not found: ${input.id}`);
+        return this.rowToNote(row);
     }
 
     async deleteNote(id: string): Promise<void> {
@@ -177,20 +190,52 @@ export class SQLiteStorage implements StorageAdapter {
 
     async searchNotes(query: string): Promise<Note[]> {
         const db = this.ensureDb();
+        if (!query.trim()) return [];
         const stmt = db.prepare(`
-      SELECT * FROM notes 
-      WHERE content_raw LIKE ? OR title LIKE ?
+      SELECT * FROM notes
+      WHERE content_raw LIKE ? ESCAPE '!' OR title LIKE ? ESCAPE '!'
+        OR content_formatted LIKE ? ESCAPE '!'
       ORDER BY created_at DESC
     `);
-        const pattern = `%${query}%`;
-        const rows = stmt.all(pattern, pattern) as Record<string, unknown>[];
+        const pattern = `%${query.replace(/[!%_]/g, '!$&')}%`;
+        const rows = stmt.all(pattern, pattern, pattern) as Record<string, unknown>[];
         return rows.map((row) => this.rowToNote(row));
     }
 
-    async findSimilarNotes(_embedding: number[], _limit: number = 5): Promise<Note[]> {
-        // TODO: Implement vector similarity search
-        // For now, return empty array - will integrate sqlite-vec later
-        return [];
+    async findSimilarNotes(embedding: number[], limit: number = 5): Promise<Note[]> {
+        const norm = magnitude(embedding);
+        if (!norm || !Number.isFinite(norm) || limit < 1) return [];
+        const ranked: { note: Note; score: number }[] = [];
+        for (const note of await this.getAllNotes()) {
+            const vector = note.embedding;
+            if (vector?.length !== embedding.length) continue;
+            const dot = vector.reduce((sum, v, i) => sum + v * embedding[i], 0);
+            const score = dot / (norm * magnitude(vector));
+            if (Number.isFinite(score)) ranked.push({ note, score });
+        }
+        return ranked.sort((a, b) => b.score - a.score).slice(0, limit).map(({ note }) => note);
+    }
+
+    async createCluster(name: string, summary: string | null = null): Promise<SmartCluster> {
+        const cluster = { id: uuidv4(), name, summary, createdAt: new Date() };
+        this.ensureDb().prepare('INSERT INTO clusters (id, name, summary, created_at) VALUES (?, ?, ?, ?)')
+            .run(cluster.id, name, summary, cluster.createdAt.toISOString());
+        return cluster;
+    }
+
+    async updateCluster(id: string, name: string, summary: string | null): Promise<void> {
+        const result = this.ensureDb().prepare('UPDATE clusters SET name = ?, summary = ? WHERE id = ?')
+            .run(name, summary, id);
+        if (!result.changes) throw new Error(`Cluster not found: ${id}`);
+    }
+
+    async deleteCluster(id: string): Promise<void> {
+        const db = this.ensureDb();
+        db.transaction(() => {
+            // Existing databases may predate ON DELETE SET NULL.
+            db.prepare('UPDATE notes SET group_id = NULL WHERE group_id = ?').run(id);
+            db.prepare('DELETE FROM clusters WHERE id = ?').run(id);
+        })();
     }
 
     async getClusters(): Promise<SmartCluster[]> {
