@@ -3,7 +3,14 @@
 import type { Settings } from "./settings";
 import type { Note } from "./notes";
 
-// Generate embedding using Ollama
+import { auth, cleanText, completion, normalizeBaseUrl, requestJson } from "./client";
+import { isVector } from "./vectors";
+import { sanitizeMediaUrl } from "./media";
+
+export function embeddingSpace(settings: Settings): string {
+    if (settings.aiProvider === "none") return "tfidf";
+    return settings.aiProvider === "openai" ? "openai:text-embedding-3-small" : "ollama:nomic-embed-text";
+}
 export async function generateEmbedding(
     text: string,
     settings: Settings
@@ -12,7 +19,7 @@ export async function generateEmbedding(
 
     try {
         if (settings.aiProvider === "ollama") {
-            const response = await fetch(`${settings.ollama.url}/api/embeddings`, {
+            const data = await requestJson(`${normalizeBaseUrl(settings.ollama.url)}/api/embeddings`, {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({
@@ -20,28 +27,25 @@ export async function generateEmbedding(
                     prompt: text,
                 }),
             });
-            if (!response.ok) return null;
-            const data = await response.json();
-            return data.embedding || null;
+            return isVector(data.embedding) ? data.embedding : null;
         } else if (settings.aiProvider === "openai") {
             if (!settings.openai.apiKey) return null;
-            const response = await fetch("https://api.openai.com/v1/embeddings", {
+            const data = await requestJson("https://api.openai.com/v1/embeddings", {
                 method: "POST",
                 headers: {
                     "Content-Type": "application/json",
-                    Authorization: `Bearer ${settings.openai.apiKey}`,
+                    ...auth(settings.openai.apiKey),
                 },
                 body: JSON.stringify({
                     model: "text-embedding-3-small",
                     input: text,
                 }),
             });
-            if (!response.ok) return null;
-            const data = await response.json();
-            return data.data?.[0]?.embedding || null;
+            const vector = Array.isArray(data.data) && data.data[0]?.embedding;
+            return isVector(vector) ? vector : null;
         }
-    } catch (error) {
-        console.warn("Embedding generation failed:", error);
+    } catch {
+        return null;
     }
     return null;
 }
@@ -58,7 +62,7 @@ export async function askMyBrain(
 
     const context = relevantNotes
         .map((n) => `[${n.title || "无标题"}]\n${n.content}`)
-        .join("\n\n---\n\n");
+        .join("\n\n---\n\n").slice(0, 12000);
 
     const prompt = `你是一个个人知识库助手。基于以下笔记内容回答用户的问题。如果笔记中没有相关信息，请说明。
 
@@ -66,13 +70,13 @@ export async function askMyBrain(
 ${context}
 
 ## 用户问题
-${question}
+${question.slice(0, 2000)}
 
 ## 回答`;
 
     try {
         if (settings.aiProvider === "ollama") {
-            const response = await fetch(`${settings.ollama.url}/api/generate`, {
+            const data = await requestJson(`${normalizeBaseUrl(settings.ollama.url)}/api/generate`, {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({
@@ -81,16 +85,14 @@ ${question}
                     stream: false,
                 }),
             });
-            if (!response.ok) throw new Error("Ollama API error");
-            const data = await response.json();
-            return data.response || "无法生成回答。";
+            return cleanText(data.response) || "无法生成回答。";
         } else if (settings.aiProvider === "openai") {
             if (!settings.openai.apiKey) throw new Error("No API key");
-            const response = await fetch("https://api.openai.com/v1/chat/completions", {
+            const data = await requestJson("https://api.openai.com/v1/chat/completions", {
                 method: "POST",
                 headers: {
                     "Content-Type": "application/json",
-                    Authorization: `Bearer ${settings.openai.apiKey}`,
+                    ...auth(settings.openai.apiKey),
                 },
                 body: JSON.stringify({
                     model: settings.openai.model,
@@ -101,12 +103,9 @@ ${question}
                     max_tokens: 1000,
                 }),
             });
-            if (!response.ok) throw new Error("OpenAI API error");
-            const data = await response.json();
-            return data.choices?.[0]?.message?.content || "无法生成回答。";
+            return completion(data) || "无法生成回答。";
         }
-    } catch (error) {
-        console.error("RAG failed:", error);
+    } catch {
         return "AI 服务暂时不可用，请稍后再试。";
     }
     return "无法生成回答。";
@@ -117,33 +116,31 @@ export async function describeImage(
     imageBase64: string,
     settings: Settings
 ): Promise<string> {
-    if (settings.aiProvider === "none") {
-        return "[图片]";
-    }
+    const url = sanitizeMediaUrl(imageBase64.startsWith("data:") ? imageBase64 :
+        `data:image/jpeg;base64,${imageBase64}`, "image");
+    if (!url || settings.aiProvider === "none") return "[图片]";
 
     try {
         if (settings.aiProvider === "ollama") {
             // Ollama with llava for image description
-            const response = await fetch(`${settings.ollama.url}/api/generate`, {
+            const data = await requestJson(`${normalizeBaseUrl(settings.ollama.url)}/api/generate`, {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({
                     model: "llava",
                     prompt: "详细描述这张图片的内容，用中文回答。",
-                    images: [imageBase64],
+                    images: [url.split(",")[1]],
                     stream: false,
                 }),
             });
-            if (!response.ok) return "[图片]";
-            const data = await response.json();
-            return data.response || "[图片]";
+            return cleanText(data.response) || "[图片]";
         } else if (settings.aiProvider === "openai") {
             if (!settings.openai.apiKey) return "[图片]";
-            const response = await fetch("https://api.openai.com/v1/chat/completions", {
+            const data = await requestJson("https://api.openai.com/v1/chat/completions", {
                 method: "POST",
                 headers: {
                     "Content-Type": "application/json",
-                    Authorization: `Bearer ${settings.openai.apiKey}`,
+                    ...auth(settings.openai.apiKey),
                 },
                 body: JSON.stringify({
                     model: "gpt-4o-mini",
@@ -152,19 +149,17 @@ export async function describeImage(
                             role: "user",
                             content: [
                                 { type: "text", text: "详细描述这张图片的内容，用中文回答。" },
-                                { type: "image_url", image_url: { url: `data:image/jpeg;base64,${imageBase64}` } },
+                                { type: "image_url", image_url: { url } },
                             ],
                         },
                     ],
                     max_tokens: 500,
                 }),
             });
-            if (!response.ok) return "[图片]";
-            const data = await response.json();
-            return data.choices?.[0]?.message?.content || "[图片]";
+            return completion(data) || "[图片]";
         }
-    } catch (error) {
-        console.warn("Image description failed:", error);
+    } catch {
+        return "[图片]";
     }
     return "[图片]";
 }
@@ -175,29 +170,26 @@ export async function transcribeAudio(
     settings: Settings
 ): Promise<string> {
     if (settings.aiProvider !== "openai" || !settings.openai.apiKey) {
-        // Fallback: use browser's SpeechRecognition
         return "";
     }
 
     try {
         const formData = new FormData();
-        formData.append("file", audioBlob, "audio.webm");
+        const extension = audioBlob.type.split(";")[0].split("/")[1] || "webm";
+        formData.append("file", audioBlob, `audio.${extension}`);
         formData.append("model", "whisper-1");
-        formData.append("language", "zh");
+        formData.append("language", settings.locale);
 
-        const response = await fetch("https://api.openai.com/v1/audio/transcriptions", {
+        const data = await requestJson("https://api.openai.com/v1/audio/transcriptions", {
             method: "POST",
             headers: {
-                Authorization: `Bearer ${settings.openai.apiKey}`,
+                ...auth(settings.openai.apiKey),
             },
             body: formData,
         });
 
-        if (!response.ok) return "";
-        const data = await response.json();
-        return data.text || "";
-    } catch (error) {
-        console.warn("Transcription failed:", error);
+        return cleanText(data.text);
+    } catch {
         return "";
     }
 }

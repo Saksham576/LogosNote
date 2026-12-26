@@ -1,6 +1,14 @@
 // Plugin system for LogosNote
 // Allows extending functionality with custom plugins
 
+import { isRecord, readJson, writeJson } from "./storage";
+
+interface PluginNote {
+    content: string;
+    title: string | null;
+    tags?: string[];
+}
+
 export interface Plugin {
     id: string;
     name: string;
@@ -11,7 +19,7 @@ export interface Plugin {
     onInit?: () => void | Promise<void>;
     onDestroy?: () => void | Promise<void>;
     // Note hooks
-    onNoteCreate?: (note: { content: string; title: string | null }) => { content: string; title: string | null } | Promise<{ content: string; title: string | null }>;
+    onNoteCreate?: (note: PluginNote) => PluginNote | Promise<PluginNote>;
     onNoteDelete?: (noteId: string) => void | Promise<void>;
     // UI hooks
     renderNoteExtra?: (noteId: string) => React.ReactNode;
@@ -38,12 +46,8 @@ const builtInPlugins: Plugin[] = [
         enabled: false,
         onNoteCreate: async (note) => {
             // Extract hashtags from content
-            const tags = note.content.match(/#[\u4e00-\u9fa5\w]+/g) || [];
-            return {
-                ...note,
-                content: note.content,
-                title: note.title,
-            };
+            const tags = note.content.match(/#[\p{L}\p{N}_]+/gu) ?? [];
+            return { ...note, tags: [...new Set([...(note.tags ?? []), ...tags])] };
         },
     },
     {
@@ -55,42 +59,50 @@ const builtInPlugins: Plugin[] = [
     },
 ];
 
-// Plugin registry
-class PluginManager {
-    private plugins: Map<string, Plugin> = new Map();
-    private initialized = false;
+const KEY = "logosnote_plugin_settings";
 
-    async init(): Promise<void> {
-        if (this.initialized) return;
+async function runHook<T>(hook: () => T | Promise<T>, fallback: T): Promise<T> {
+    try {
+        return await hook();
+    } catch (error) {
+        console.warn("Plugin hook failed", error);
+        return fallback;
+    }
+}
 
-        // Load built-in plugins
-        for (const plugin of builtInPlugins) {
-            this.register(plugin);
-        }
+export class PluginManager {
+    private plugins = new Map<string, Plugin>();
+    private initialization?: Promise<void>;
 
-        // Load user plugins from localStorage
-        this.loadUserPluginSettings();
+    init(): Promise<void> {
+        return this.initialization ??= this.initialize();
+    }
 
-        // Initialize enabled plugins
+    private async initialize() {
+        for (const plugin of builtInPlugins) this.register(plugin);
+        const settings = readJson(KEY);
         for (const plugin of this.plugins.values()) {
-            if (plugin.enabled && plugin.onInit) {
-                await plugin.onInit();
-            }
+            const enabled = isRecord(settings) ? settings[plugin.id] : undefined;
+            if (typeof enabled === "boolean") plugin.enabled = enabled;
+            if (plugin.enabled) await this.start(plugin);
         }
+    }
 
-        this.initialized = true;
+    private async start(plugin: Plugin) {
+        plugin.enabled = await runHook(async () => {
+            await plugin.onInit?.();
+            return true;
+        }, false);
     }
 
     register(plugin: Plugin): void {
-        this.plugins.set(plugin.id, plugin);
+        this.plugins.set(plugin.id, { ...plugin });
     }
 
-    unregister(id: string): void {
+    async unregister(id: string): Promise<void> {
         const plugin = this.plugins.get(id);
-        if (plugin?.onDestroy) {
-            plugin.onDestroy();
-        }
         this.plugins.delete(id);
+        if (plugin?.enabled) await runHook(() => plugin.onDestroy?.(), undefined);
     }
 
     getPlugin(id: string): Plugin | undefined {
@@ -107,32 +119,28 @@ class PluginManager {
 
     async enablePlugin(id: string): Promise<void> {
         const plugin = this.plugins.get(id);
-        if (plugin) {
-            plugin.enabled = true;
-            if (plugin.onInit) {
-                await plugin.onInit();
-            }
+        if (plugin && !plugin.enabled) {
+            await this.start(plugin);
             this.saveUserPluginSettings();
         }
     }
 
     async disablePlugin(id: string): Promise<void> {
         const plugin = this.plugins.get(id);
-        if (plugin) {
-            if (plugin.onDestroy) {
-                await plugin.onDestroy();
-            }
+        if (plugin?.enabled) {
             plugin.enabled = false;
+            await runHook(() => plugin.onDestroy?.(), undefined);
             this.saveUserPluginSettings();
         }
     }
 
-    // Hook runners
-    async runNoteCreateHooks(note: { content: string; title: string | null }): Promise<{ content: string; title: string | null }> {
+    async runNoteCreateHooks(note: PluginNote): Promise<PluginNote> {
         let result = note;
         for (const plugin of this.getEnabledPlugins()) {
-            if (plugin.onNoteCreate) {
-                result = await plugin.onNoteCreate(result);
+            if (!plugin.onNoteCreate) continue;
+            const next = await runHook(() => plugin.onNoteCreate!({ ...result }), result);
+            if (typeof next?.content === "string" && (next.title === null || typeof next.title === "string")) {
+                result = next;
             }
         }
         return result;
@@ -140,49 +148,29 @@ class PluginManager {
 
     async runNoteDeleteHooks(noteId: string): Promise<void> {
         for (const plugin of this.getEnabledPlugins()) {
-            if (plugin.onNoteDelete) {
-                await plugin.onNoteDelete(noteId);
-            }
+            await runHook(() => plugin.onNoteDelete?.(noteId), undefined);
         }
     }
 
-    async runTransformPromptHooks(prompt: string): Promise<string> {
-        let result = prompt;
+    private async transform(text: string, hook: "transformPrompt" | "processAIResponse") {
         for (const plugin of this.getEnabledPlugins()) {
-            if (plugin.transformPrompt) {
-                result = await plugin.transformPrompt(result);
-            }
+            const next = await runHook(() => plugin[hook]?.(text), text);
+            if (typeof next === "string") text = next;
         }
-        return result;
+        return text;
     }
 
-    private loadUserPluginSettings(): void {
-        if (typeof window === "undefined") return;
-        const settings = localStorage.getItem("logosnote_plugin_settings");
-        if (settings) {
-            try {
-                const parsed = JSON.parse(settings) as Record<string, boolean>;
-                for (const [id, enabled] of Object.entries(parsed)) {
-                    const plugin = this.plugins.get(id);
-                    if (plugin) {
-                        plugin.enabled = enabled;
-                    }
-                }
-            } catch (e) {
-                console.warn("Failed to load plugin settings:", e);
-            }
-        }
+    runTransformPromptHooks(prompt: string) {
+        return this.transform(prompt, "transformPrompt");
     }
 
-    private saveUserPluginSettings(): void {
-        if (typeof window === "undefined") return;
-        const settings: Record<string, boolean> = {};
-        for (const plugin of this.plugins.values()) {
-            settings[plugin.id] = plugin.enabled;
-        }
-        localStorage.setItem("logosnote_plugin_settings", JSON.stringify(settings));
+    runProcessAIResponseHooks(response: string) {
+        return this.transform(response, "processAIResponse");
+    }
+
+    private saveUserPluginSettings() {
+        return writeJson(KEY, Object.fromEntries(this.getAllPlugins().map(p => [p.id, p.enabled])));
     }
 }
 
-// Global singleton
 export const pluginManager = new PluginManager();

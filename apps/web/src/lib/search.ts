@@ -1,204 +1,104 @@
-// Advanced vector search with better embeddings and semantic similarity
-
 import type { Note } from "./notes";
 import type { Settings } from "./settings";
+import { embeddingSpace, generateEmbedding } from "./ai";
+import { cosineSimilarity, isVector, normalize, tokenize, vectorizer } from "./vectors";
 
-// TF-IDF based embedding (better than simple char codes)
-export function tfidfEmbedding(text: string, allTexts: string[] = []): number[] {
-    const words = tokenize(text);
-    const tf = computeTF(words);
-    const idf = computeIDF(words, allTexts);
+export { cosineSimilarity as cosineSim, tfidfEmbedding } from "./vectors";
 
-    // Create 128-dim vector using hash trick
-    const vector = new Array(128).fill(0);
-
-    for (const word of Object.keys(tf)) {
-        const tfidf = tf[word] * (idf[word] || 1);
-        const hash = simpleHash(word) % 128;
-        vector[hash] += tfidf;
-    }
-
-    // L2 normalize
-    const norm = Math.sqrt(vector.reduce((sum, v) => sum + v * v, 0)) || 1;
-    return vector.map((v) => v / norm);
-}
-
-function tokenize(text: string): string[] {
-    // Split on whitespace and punctuation, handle Chinese
-    return text
-        .toLowerCase()
-        .replace(/[^\u4e00-\u9fa5a-z0-9]/g, " ")
-        .split(/\s+/)
-        .filter((w) => w.length > 0);
-}
-
-function computeTF(words: string[]): Record<string, number> {
-    const tf: Record<string, number> = {};
-    for (const word of words) {
-        tf[word] = (tf[word] || 0) + 1;
-    }
-    const max = Math.max(...Object.values(tf), 1);
-    for (const word of Object.keys(tf)) {
-        tf[word] = 0.5 + 0.5 * (tf[word] / max);
-    }
-    return tf;
-}
-
-function computeIDF(words: string[], allTexts: string[]): Record<string, number> {
-    if (allTexts.length === 0) {
-        return {};
-    }
-
-    const df: Record<string, number> = {};
-    for (const text of allTexts) {
-        const textWords = new Set(tokenize(text));
-        for (const word of textWords) {
-            df[word] = (df[word] || 0) + 1;
-        }
-    }
-
-    const idf: Record<string, number> = {};
-    const N = allTexts.length;
-    for (const word of Object.keys(df)) {
-        idf[word] = Math.log((N + 1) / (df[word] + 1)) + 1;
-    }
-
-    return idf;
-}
-
-function simpleHash(str: string): number {
-    let hash = 0;
-    for (let i = 0; i < str.length; i++) {
-        const char = str.charCodeAt(i);
-        hash = ((hash << 5) - hash) + char;
-        hash = hash & hash;
-    }
-    return Math.abs(hash);
-}
-
-// Cosine similarity
-export function cosineSim(a: number[], b: number[]): number {
-    if (a.length !== b.length) return 0;
-    let dot = 0, normA = 0, normB = 0;
-    for (let i = 0; i < a.length; i++) {
-        dot += a[i] * b[i];
-        normA += a[i] * a[i];
-        normB += b[i] * b[i];
-    }
-    return dot / (Math.sqrt(normA) * Math.sqrt(normB) || 1);
-}
-
-// Semantic search with ranking
 export interface SearchResult {
     note: Note;
     score: number;
     highlights: string[];
 }
 
-export function semanticSearch(
-    query: string,
-    notes: Note[],
-    limit: number = 10
-): SearchResult[] {
-    const allTexts = notes.map((n) => n.content);
-    const queryEmbedding = tfidfEmbedding(query, allTexts);
-    const queryWords = new Set(tokenize(query));
-
-    const results: SearchResult[] = notes.map((note) => {
-        // Compute embedding similarity
-        const noteEmbedding = note.embedding || tfidfEmbedding(note.content, allTexts);
-        const embeddingSim = cosineSim(queryEmbedding, noteEmbedding);
-
-        // Keyword match boost
-        const noteWords = tokenize(note.content);
-        const matchingWords = noteWords.filter((w) => queryWords.has(w));
-        const keywordBoost = matchingWords.length / Math.max(queryWords.size, 1) * 0.3;
-
-        // Title match boost
-        const titleWords = tokenize(note.title || "");
-        const titleMatch = titleWords.some((w) => queryWords.has(w)) ? 0.2 : 0;
-
-        // Extract highlights
-        const highlights = extractHighlights(note.content, Array.from(queryWords));
-
-        return {
-            note,
-            score: embeddingSim + keywordBoost + titleMatch,
-            highlights,
-        };
-    });
-
-    return results
-        .filter((r) => r.score > 0.1)
-        .sort((a, b) => b.score - a.score)
-        .slice(0, limit);
-}
-
-function extractHighlights(content: string, queryWords: string[]): string[] {
-    const sentences = content.split(/[。！？\n]/);
+function extractHighlights(content: string, terms: string[]): string[] {
     const highlights: string[] = [];
-
-    for (const sentence of sentences) {
-        const lower = sentence.toLowerCase();
-        if (queryWords.some((w) => lower.includes(w))) {
-            if (sentence.trim().length > 0) {
-                highlights.push(sentence.trim().slice(0, 100));
-            }
+    for (const sentence of content.split(/[。！？.!?\n]/)) {
+        const text = normalize(sentence);
+        for (const term of terms) {
+            const index = text.indexOf(term);
+            if (index < 0) continue;
+            const start = Math.max(0, index - Math.max(0, (100 - term.length) / 2));
+            highlights.push(sentence.slice(start, start + 100).trim());
+            break;
         }
-        if (highlights.length >= 2) break;
+        if (highlights.length === 2) break;
     }
-
     return highlights;
 }
 
-// Generate embeddings for all notes using AI or fallback
+export function semanticSearch(query: string, notes: Note[], limit = 10): SearchResult[] {
+    const phrase = normalize(query.trim());
+    const words = [...new Set(tokenize(phrase))];
+    if (!words.length || limit <= 0) return [];
+
+    const corpus = notes.map(n => tokenize(n.content));
+    const embed = vectorizer(corpus);
+    const target = embed(words);
+    const results: SearchResult[] = [];
+    notes.forEach((note, i) => {
+        const tokens = new Set(corpus[i]);
+        const matches = words.filter(word => tokens.has(word)).length;
+        const substring = normalize(note.content).includes(phrase);
+        const title = normalize(note.title ?? "");
+        const titleHit = title.includes(phrase) || words.some(word => title.includes(word));
+        // Shared hash buckets alone are not evidence of a match.
+        if (!matches && !substring && !titleHit) return;
+        const similarity = cosineSimilarity(target, embed(corpus[i]));
+        const keywords = substring ? 1 : matches / words.length;
+        results.push({
+            note,
+            score: Math.min(1, similarity * 0.5 + keywords * 0.35 + (titleHit ? 0.15 : 0)),
+            highlights: extractHighlights(note.content, [phrase, ...words]),
+        });
+    });
+    return results.sort((a, b) => b.score - a.score).slice(0, limit);
+}
+
+export async function relevantNotes(query: string, notes: Note[], settings: Settings, limit = 5): Promise<Note[]> {
+    const local = semanticSearch(query, notes, notes.length);
+    const scores = new Map(local.map(({ note, score }) => [note.id, score]));
+    const space = embeddingSpace(settings);
+    // Before space tags, the two fixed models produced 768 and 1536 dimensions.
+    // Only infer for retrieval. Rebuild untagged vectors on the next batch run.
+    const legacySize = settings.aiProvider === "ollama" ? 768 : 1536;
+    const candidates = space === "tfidf" ? [] : notes.filter(n => isVector(n.embedding) &&
+        (n.embeddingSpace === space || (n.embeddingSpace === undefined && n.embedding.length === legacySize)));
+    if (candidates.length) {
+        const target = await generateEmbedding(query, settings);
+        if (target) {
+            for (const note of candidates) {
+                if (note.embedding?.length !== target.length) continue;
+                scores.set(note.id, Math.max(scores.get(note.id) ?? 0, cosineSimilarity(target, note.embedding)));
+            }
+        }
+    }
+    // Keep recent notes as context for general questions without keyword hits.
+    return [...notes].sort((a, b) => (scores.get(b.id) ?? 0) - (scores.get(a.id) ?? 0))
+        .slice(0, Math.max(0, limit));
+}
+
 export async function generateAllEmbeddings(
     notes: Note[],
     settings: Settings,
     onProgress?: (current: number, total: number) => void
 ): Promise<Note[]> {
-    const allTexts = notes.map((n) => n.content);
-    const updatedNotes: Note[] = [];
-
-    for (let i = 0; i < notes.length; i++) {
-        const note = notes[i];
-
-        if (!note.embedding) {
-            // Try AI embedding first
-            let embedding: number[] | null = null;
-
-            if (settings.aiProvider === "ollama") {
-                try {
-                    const res = await fetch(`${settings.ollama.url}/api/embeddings`, {
-                        method: "POST",
-                        headers: { "Content-Type": "application/json" },
-                        body: JSON.stringify({
-                            model: "nomic-embed-text",
-                            prompt: note.content,
-                        }),
-                    });
-                    if (res.ok) {
-                        const data = await res.json();
-                        embedding = data.embedding;
-                    }
-                } catch (e) {
-                    // Fallback to TF-IDF
-                }
-            }
-
-            if (!embedding) {
-                embedding = tfidfEmbedding(note.content, allTexts);
-            }
-
-            updatedNotes.push({ ...note, embedding });
-        } else {
-            updatedNotes.push(note);
+    const corpus = notes.map(n => tokenize(n.content));
+    const embed = vectorizer(corpus);
+    const space = embeddingSpace(settings);
+    const result: Note[] = [];
+    for (const [i, note] of notes.entries()) {
+        if (isVector(note.embedding) && note.embeddingSpace === space &&
+            (space !== "tfidf" || note.embedding.length === 128)) result.push(note);
+        else {
+            const embedding = await generateEmbedding(note.content, settings);
+            result.push({
+                ...note,
+                embedding: embedding ?? embed(corpus[i]),
+                embeddingSpace: embedding ? space : "tfidf",
+            });
         }
-
-        if (onProgress) {
-            onProgress(i + 1, notes.length);
-        }
+        onProgress?.(i + 1, notes.length);
     }
-
-    return updatedNotes;
+    return result;
 }

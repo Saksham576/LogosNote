@@ -1,129 +1,136 @@
-// CRDT-based synchronization using Yjs
-// Supports offline editing with automatic conflict resolution
-
 import * as Y from "yjs";
 import { IndexeddbPersistence } from "y-indexeddb";
-import type { Note, Cluster } from "./notes";
+import { type Note, type Cluster, isCluster, parseNote, validateNote } from "./notes";
+import { generateId, isRecord } from "./storage";
 
-const DOC_NAME = "logosnote-crdt";
+let ydoc: Y.Doc | undefined;
+let persistence: IndexeddbPersistence | undefined;
+let lastSync: Date | null = null;
 
-// Singleton Yjs document
-let ydoc: Y.Doc | null = null;
-let persistence: IndexeddbPersistence | null = null;
-let notesArray: Y.Array<Note> | null = null;
-let clustersArray: Y.Array<Cluster> | null = null;
-
-// Initialize CRDT document
 export function initSync(): Y.Doc {
     if (ydoc) return ydoc;
-
     ydoc = new Y.Doc();
-
-    // Shared types
-    notesArray = ydoc.getArray<Note>("notes");
-    clustersArray = ydoc.getArray<Cluster>("clusters");
-
-    // Persist to IndexedDB for offline support
-    if (typeof window !== "undefined") {
-        persistence = new IndexeddbPersistence(DOC_NAME, ydoc);
-        persistence.on("synced", () => {
-            console.log("[CRDT] Synced with IndexedDB");
-        });
+    if (typeof indexedDB !== "undefined") {
+        persistence = new IndexeddbPersistence("logosnote-crdt", ydoc);
+        persistence.on("synced", () => { lastSync = new Date(); });
     }
-
     return ydoc;
 }
 
-// Get notes from CRDT
+// Callers needing a complete local snapshot should await IndexedDB hydration.
+export async function whenSynced(): Promise<Y.Doc> {
+    const doc = initSync();
+    await persistence?.whenSynced;
+    return doc;
+}
+
+export async function closeSync(): Promise<void> {
+    await persistence?.destroy();
+    ydoc?.destroy();
+    ydoc = persistence = undefined;
+    lastSync = null;
+}
+
+// Keep existing Y.Array documents readable. Resolve concurrent duplicate IDs
+// in replicated array order, removing all versions on the next local edit.
+function unique<T extends { id: string }>(items: T[]): T[] {
+    return [...new Map(items.map(item => [item.id, item])).values()];
+}
+
 export function getCRDTNotes(): Note[] {
-    if (!notesArray) initSync();
-    return notesArray?.toArray() || [];
+    return unique(initSync().getArray("notes").toArray().map(parseNote).filter(note => note !== null));
 }
 
-// Add note to CRDT
-export function addCRDTNote(note: Note): void {
-    if (!notesArray) initSync();
-    notesArray?.unshift([note]);
-}
-
-// Update note in CRDT
-export function updateCRDTNote(id: string, updates: Partial<Note>): void {
-    if (!notesArray) initSync();
-    const notes = notesArray?.toArray() || [];
-    const index = notes.findIndex((n) => n.id === id);
-    if (index !== -1) {
-        const updated = { ...notes[index], ...updates };
-        notesArray?.delete(index, 1);
-        notesArray?.insert(index, [updated]);
-    }
-}
-
-// Delete note from CRDT
-export function deleteCRDTNote(id: string): void {
-    if (!notesArray) initSync();
-    const notes = notesArray?.toArray() || [];
-    const index = notes.findIndex((n) => n.id === id);
-    if (index !== -1) {
-        notesArray?.delete(index, 1);
-    }
-}
-
-// Get clusters from CRDT
-export function getCRDTClusters(): Cluster[] {
-    if (!clustersArray) initSync();
-    return clustersArray?.toArray() || [];
-}
-
-// Update clusters in CRDT
-export function setCRDTClusters(clusters: Cluster[]): void {
-    if (!clustersArray) initSync();
-    if (clustersArray) {
-        // Clear and replace
-        while (clustersArray.length > 0) {
-            clustersArray.delete(0, 1);
+function replaceNote(id: string, note?: Note, prepend = false) {
+    const doc = initSync();
+    const notes = doc.getArray("notes");
+    doc.transact(() => {
+        let index = 0;
+        const values = notes.toArray();
+        for (let i = values.length - 1; i >= 0; i--) {
+            const item = values[i];
+            if (isRecord(item) && item.id === id) {
+                index = i;
+                notes.delete(i);
+            }
         }
-        clustersArray.push(clusters);
+        if (note) notes.insert(prepend ? 0 : index, [note]);
+    });
+}
+
+export function addCRDTNote(note: Note): void {
+    replaceNote(note.id, note, true);
+}
+
+export function updateCRDTNote(id: string, updates: Partial<Note>): void {
+    const note = getCRDTNotes().find(n => n.id === id);
+    if (note) replaceNote(id, { ...note, ...updates, id });
+}
+
+export function deleteCRDTNote(id: string): void {
+    replaceNote(id);
+}
+
+export function getCRDTClusters(): Cluster[] {
+    return unique(initSync().getArray("clusters").toArray().filter(isCluster));
+}
+
+export function setCRDTClusters(clusters: Cluster[]): void {
+    const doc = initSync();
+    const array = doc.getArray<Cluster>("clusters");
+    doc.transact(() => {
+        array.delete(0, array.length);
+        array.push(unique(clusters));
+    });
+}
+
+export function onCRDTChange(callback: () => void): () => void {
+    const doc = initSync();
+    const handler = () => callback();
+    doc.on("update", handler);
+    return () => doc.off("update", handler);
+}
+
+export function getSyncStatus() {
+    return { synced: persistence?.synced ?? false, lastSync };
+}
+
+export function exportState(): Uint8Array {
+    return Y.encodeStateAsUpdate(initSync());
+}
+
+export function importState(update: Uint8Array): boolean {
+    const draft = new Y.Doc();
+    try {
+        const notes = draft.getArray<Note>("notes");
+        const clusters = draft.getArray<Cluster>("clusters");
+        Y.applyUpdate(draft, exportState());
+        Y.applyUpdate(draft, update);
+        // Yjs shares a root name across types. Keyed writes are invisible to
+        // Y.Array.toArray(), and pending structs cannot yet be validated.
+        if (notes._map.size || clusters._map.size || draft.store.pendingStructs) return false;
+        if (draft.share.size !== 2 || !clusters.toArray().every(isCluster) ||
+            !notes.toArray().every(validateNote)) return false;
+        Y.applyUpdate(initSync(), update);
+        return true;
+    } catch {
+        return false;
+    } finally {
+        draft.destroy();
     }
 }
 
-// Subscribe to changes
-export function onCRDTChange(callback: () => void): () => void {
-    if (!ydoc) initSync();
-    const handler = () => callback();
-    notesArray?.observe(handler);
-    return () => notesArray?.unobserve(handler);
-}
-
-// Get sync status
-export function getSyncStatus(): {
-    synced: boolean;
-    lastSync: Date | null;
-} {
-    return {
-        synced: persistence?.synced ?? false,
-        lastSync: persistence?.synced ? new Date() : null,
-    };
-}
-
-// Export state for backup
-export function exportState(): Uint8Array {
-    if (!ydoc) initSync();
-    return Y.encodeStateAsUpdate(ydoc!);
-}
-
-// Import state from backup
-export function importState(update: Uint8Array): void {
-    if (!ydoc) initSync();
-    Y.applyUpdate(ydoc!, update);
-}
-
-// Generate sync ID for device
+let sessionId: string | undefined;
 export function getDeviceId(): string {
     if (typeof window === "undefined") return "server";
-    let deviceId = localStorage.getItem("logosnote_device_id");
-    if (!deviceId) {
-        deviceId = crypto.randomUUID();
-        localStorage.setItem("logosnote_device_id", deviceId);
+    const key = "logosnote_device_id";
+    try {
+        const stored = localStorage.getItem(key);
+        if (stored) return stored;
+        sessionId ??= generateId();
+        localStorage.setItem(key, sessionId);
+    } catch {
+        sessionId ??= generateId();
     }
-    return deviceId;
+    return sessionId;
 }

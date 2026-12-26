@@ -1,4 +1,5 @@
-// Settings and configuration for LogosNote
+import { auth, cleanText, completion, normalizeBaseUrl, requestJson } from "./client";
+import { isRecord, readJson, writeJson } from "./storage";
 
 export type AIProvider = "ollama" | "openai" | "none";
 
@@ -15,7 +16,7 @@ export interface Settings {
     };
 }
 
-const SETTINGS_KEY = "logosnote_settings";
+export const SETTINGS_KEY = "logosnote_settings";
 
 export const defaultSettings: Settings = {
     locale: "zh",
@@ -31,19 +32,28 @@ export const defaultSettings: Settings = {
 };
 
 export function loadSettings(): Settings {
-    if (typeof window === "undefined") return defaultSettings;
-    const stored = localStorage.getItem(SETTINGS_KEY);
-    if (!stored) return defaultSettings;
+    const raw = readJson(SETTINGS_KEY);
+    const value = isRecord(raw) ? raw : {};
+    const ollama = isRecord(value.ollama) ? value.ollama : {};
+    const openai = isRecord(value.openai) ? value.openai : {};
+    const { aiProvider } = value;
+    const field = (v: unknown, fallback: string) => typeof v === "string" && v.trim() || fallback;
+    let url = defaultSettings.ollama.url;
     try {
-        return { ...defaultSettings, ...JSON.parse(stored) };
+        url = normalizeBaseUrl(field(ollama.url, url));
     } catch {
-        return defaultSettings;
+        // Retain the local default for invalid stored addresses.
     }
+    return {
+        locale: value.locale === "en" ? "en" : "zh",
+        aiProvider: aiProvider === "openai" || aiProvider === "none" ? aiProvider : "ollama",
+        ollama: { url, model: field(ollama.model, defaultSettings.ollama.model) },
+        openai: { apiKey: field(openai.apiKey, ""), model: field(openai.model, defaultSettings.openai.model) },
+    };
 }
 
-export function saveSettings(settings: Settings): void {
-    if (typeof window === "undefined") return;
-    localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+export function saveSettings(settings: Settings): boolean {
+    return writeJson(SETTINGS_KEY, settings);
 }
 
 // AI Title Generation
@@ -63,8 +73,8 @@ export async function generateTitle(
         } else if (aiProvider === "openai") {
             return await generateTitleWithOpenAI(content, settings.openai);
         }
-    } catch (error) {
-        console.warn("AI title generation failed:", error);
+    } catch {
+        return fallbackTitle(content);
     }
 
     return fallbackTitle(content);
@@ -80,7 +90,7 @@ async function generateTitleWithOllama(
     config: Settings["ollama"]
 ): Promise<string> {
     const shortContent = content.slice(0, 50);
-    const response = await fetch(`${config.url}/api/generate`, {
+    const data = await requestJson(`${normalizeBaseUrl(config.url)}/api/generate`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -88,21 +98,15 @@ async function generateTitleWithOllama(
             prompt: `将以下内容概括为5字标题：${shortContent}`,
             stream: false,
             options: {
-                num_predict: 30,
+                num_predict: 256,
                 temperature: 0.1,
             },
         }),
     });
 
-    if (!response.ok) throw new Error("Ollama API error");
-    const data = await response.json();
-    let title = data.response?.trim() || "";
-
-    // Clean up: remove thinking tags, quotes, prefixes
-    title = title
-        .replace(/<think>[\s\S]*?<\/think>/g, "")
-        .replace(/^["'`【「]|["'`】」]$/g, "")
+    const title = cleanText(data.response)
         .replace(/^(标题|概括|答案|回答)[:：]\s*/i, "")
+        .replace(/^["'`【「]|["'`】」]$/g, "")
         .split("\n")[0]
         .trim()
         .slice(0, 20); // Limit to 20 chars
@@ -118,13 +122,11 @@ async function generateTitleWithOpenAI(
     content: string,
     config: Settings["openai"]
 ): Promise<string> {
-    if (!config.apiKey) throw new Error("OpenAI API key not configured");
-
-    const response = await fetch("https://api.openai.com/v1/chat/completions", {
+    const data = await requestJson("https://api.openai.com/v1/chat/completions", {
         method: "POST",
         headers: {
             "Content-Type": "application/json",
-            Authorization: `Bearer ${config.apiKey}`,
+            ...auth(config.apiKey),
         },
         body: JSON.stringify({
             model: config.model,
@@ -134,34 +136,27 @@ async function generateTitleWithOpenAI(
                     content:
                         "You are a helpful assistant. Generate a short title (max 20 chars) for the given note. Reply with ONLY the title, nothing else.",
                 },
-                { role: "user", content },
+                { role: "user", content: content.slice(0, 4000) },
             ],
             max_tokens: 50,
         }),
     });
 
-    if (!response.ok) throw new Error("OpenAI API error");
-    const data = await response.json();
-    return (
-        data.choices?.[0]?.message?.content?.trim().replace(/^["']|["']$/g, "") ||
-        fallbackTitle(content)
-    );
+    return completion(data).replace(/^["']|["']$/g, "").slice(0, 20) || fallbackTitle(content);
 }
 
-// Check AI provider status
-export async function checkAIStatus(settings: Settings): Promise<boolean> {
+export async function checkAIStatus(settings: Settings, signal?: AbortSignal): Promise<boolean> {
     if (settings.aiProvider === "none") return false;
-
     try {
         if (settings.aiProvider === "ollama") {
-            const response = await fetch(`${settings.ollama.url}/api/tags`);
-            return response.ok;
-        } else if (settings.aiProvider === "openai") {
-            // Just check if key exists
-            return !!settings.openai.apiKey;
+            const data = await requestJson(`${normalizeBaseUrl(settings.ollama.url)}/api/tags`, { signal }, 5000);
+            return Array.isArray(data.models);
         }
+        const data = await requestJson("https://api.openai.com/v1/models", {
+            headers: auth(settings.openai.apiKey), signal,
+        }, 5000);
+        return Array.isArray(data.data);
     } catch {
         return false;
     }
-    return false;
 }

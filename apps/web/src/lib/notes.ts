@@ -1,4 +1,7 @@
-// Types for advanced features
+import { isRecord, readJson, writeJson } from "./storage";
+import { sanitizeMediaUrl } from "./media";
+import { cosineSimilarity, isVector, tokenize, vectorizer } from "./vectors";
+export { simpleEmbedding, cosineSimilarity } from "./vectors";
 
 export interface Note {
     id: string;
@@ -8,6 +11,7 @@ export interface Note {
     type: "text" | "voice" | "image";
     imageUrl?: string;
     embedding?: number[];
+    embeddingSpace?: string;
     clusterId?: string;
 }
 
@@ -21,66 +25,113 @@ export interface Cluster {
 export const NOTES_KEY = "logosnote_notes";
 export const CLUSTERS_KEY = "logosnote_clusters";
 
-// Load/Save notes
+export function parseNote(value: unknown): Note | null {
+    if (!isRecord(value)) return null;
+    const { id, content, title, createdAt, type, embedding, embeddingSpace, clusterId } = value;
+    if (typeof id !== "string" || !id.trim() || typeof content !== "string" ||
+        typeof createdAt !== "string" || !Number.isFinite(Date.parse(createdAt)) ||
+        (type !== "text" && type !== "image" && type !== "voice")) return null;
+    const note: Note = { id, content, type, createdAt, title: typeof title === "string" ? title : null };
+    const url = sanitizeMediaUrl(value.imageUrl, type);
+    if (url) note.imageUrl = url;
+    if (isVector(embedding)) {
+        note.embedding = embedding;
+        if (typeof embeddingSpace === "string") note.embeddingSpace = embeddingSpace;
+    }
+    if (typeof clusterId === "string") note.clusterId = clusterId;
+    return note;
+}
+
+// Imports must be lossless. Unlike startup recovery, reject a record that would
+// require discarding or replacing any optional field.
+export function validateNote(value: unknown): Note | null {
+    const note = parseNote(value);
+    if (!note || !isRecord(value) || value.imageUrl !== note.imageUrl ||
+        value.embedding !== note.embedding || value.title !== note.title ||
+        value.clusterId !== note.clusterId || value.embeddingSpace !== note.embeddingSpace) return null;
+    return note;
+}
+
+export function isCluster(value: unknown): value is Cluster {
+    return isRecord(value) && typeof value.id === "string" && !!value.id &&
+        typeof value.name === "string" && Array.isArray(value.noteIds) &&
+        value.noteIds.every(id => typeof id === "string");
+}
+
+function parseNotes(raw: unknown[]): Note[] {
+    const notes = new Map<string, Note>();
+    for (const value of raw) {
+        const note = parseNote(value);
+        if (note && !notes.has(note.id)) notes.set(note.id, note);
+    }
+    return [...notes.values()];
+}
+
+type NotesSnapshot =
+    | { status: "ok"; notes: Note[] }
+    | { status: "unavailable"; notes: Note[] }
+    | { status: "corrupt"; notes: Note[]; raw: string };
+
+export function readNotes(): NotesSnapshot {
+    let raw: string | null;
+    try {
+        raw = localStorage.getItem(NOTES_KEY);
+    } catch {
+        return { status: "unavailable", notes: [] };
+    }
+    if (raw === null) return { status: "ok", notes: [] };
+    let data: unknown;
+    try {
+        data = JSON.parse(raw);
+    } catch {
+        return { status: "corrupt", notes: [], raw };
+    }
+    return Array.isArray(data) ? { status: "ok", notes: parseNotes(data) } :
+        { status: "corrupt", notes: [], raw };
+}
+
 export function loadNotes(): Note[] {
-    if (typeof window === "undefined") return [];
-    const stored = localStorage.getItem(NOTES_KEY);
-    if (!stored) return [];
+    return readNotes().notes;
+}
+
+export function saveNotes(notes: Note[]): boolean {
+    return writeJson(NOTES_KEY, notes);
+}
+
+export function resetCorruptNotes(expected: string): boolean {
+    const latest = readNotes();
+    return latest.status === "corrupt" && latest.raw === expected && saveNotes([]);
+}
+
+// Re-read before each mutation, including deferred AI callbacks and other tabs.
+// A failed read must never turn into a successful write of an empty snapshot.
+export function updateNotes(change: (current: Note[]) => Note[]): Note[] | null {
     try {
-        return JSON.parse(stored);
+        const snapshot = readNotes();
+        if (snapshot.status !== "ok") return null;
+        const current = snapshot.notes;
+        const next = change(current);
+        return next === current || saveNotes(next) ? next : null;
     } catch {
-        return [];
+        return null;
     }
 }
 
-export function saveNotes(notes: Note[]): void {
-    if (typeof window === "undefined") return;
-    localStorage.setItem(NOTES_KEY, JSON.stringify(notes));
-}
-
-// Load/Save clusters
 export function loadClusters(): Cluster[] {
-    if (typeof window === "undefined") return [];
-    const stored = localStorage.getItem(CLUSTERS_KEY);
-    if (!stored) return [];
-    try {
-        return JSON.parse(stored);
-    } catch {
-        return [];
-    }
+    const raw = readJson(CLUSTERS_KEY);
+    return Array.isArray(raw) ? raw.filter(isCluster) : [];
 }
 
-export function saveClusters(clusters: Cluster[]): void {
-    if (typeof window === "undefined") return;
-    localStorage.setItem(CLUSTERS_KEY, JSON.stringify(clusters));
+export function saveClusters(clusters: Cluster[]): boolean {
+    return writeJson(CLUSTERS_KEY, clusters);
 }
 
-// Simple embedding using character codes (fallback when AI not available)
-export function simpleEmbedding(text: string): number[] {
-    const vector = new Array(64).fill(0);
-    const words = text.toLowerCase().split(/\s+/);
-    words.forEach((word, i) => {
-        for (let j = 0; j < word.length && j < 64; j++) {
-            vector[(i + j) % 64] += word.charCodeAt(j) / 255;
-        }
-    });
-    // Normalize
-    const magnitude = Math.sqrt(vector.reduce((sum, v) => sum + v * v, 0)) || 1;
-    return vector.map((v) => v / magnitude);
-}
-
-// Cosine similarity
-export function cosineSimilarity(a: number[], b: number[]): number {
-    if (a.length !== b.length) return 0;
-    let dot = 0,
-        normA = 0,
-        normB = 0;
-    for (let i = 0; i < a.length; i++) {
-        dot += a[i] * b[i];
-        normA += a[i] * a[i];
-        normB += b[i] * b[i];
-    }
-    return dot / (Math.sqrt(normA) * Math.sqrt(normB) || 1);
+function comparableVectors(notes: Note[]): number[][] {
+    const first = notes[0];
+    if (notes.every(n => isVector(n.embedding) && n.embedding.length === first.embedding?.length &&
+        n.embeddingSpace === first.embeddingSpace)) return notes.map(n => n.embedding!);
+    const corpus = notes.map(n => tokenize(n.content));
+    return corpus.map(vectorizer(corpus));
 }
 
 // K-means clustering - works with 2+ notes
@@ -96,49 +147,53 @@ export function clusterNotes(notes: Note[], k: number = 3): Cluster[] {
         ];
     }
 
-    // Ensure all notes have embeddings
-    const notesWithEmbeddings = notes.map((n) => ({
-        ...n,
-        embedding: n.embedding || simpleEmbedding(n.content),
-    }));
+    const actualK = Math.max(1, Math.min(Number.isFinite(k) ? Math.floor(k) : 1, notes.length));
+    const embeddings = comparableVectors(notes);
+    const assignments = new Array<number>(notes.length).fill(-1);
 
-    // Adjust k based on note count
-    const actualK = Math.min(k, Math.ceil(notes.length / 2));
-    const embeddings = notesWithEmbeddings.map((n) => n.embedding!);
-    const assignments = new Array(embeddings.length).fill(0);
-
-    // Initialize centroids randomly
-    const centroids: number[][] = [];
-    const used = new Set<number>();
+    // Farthest-first seeding avoids choosing several near-identical notes.
+    // Zero vectors have no direction and even their self-similarity is zero.
+    // Exclude them from seeding, but still assign every note below.
+    const nearest = embeddings.map(vector => vector.some(v => v !== 0) ? -Infinity : 1);
+    const first = Math.max(0, nearest.indexOf(-Infinity));
+    const centroids = [embeddings[first]];
+    nearest[first] = 1;
     while (centroids.length < actualK) {
-        const idx = Math.floor(Math.random() * embeddings.length);
-        if (!used.has(idx)) {
-            used.add(idx);
-            centroids.push([...embeddings[idx]]);
-        }
+        const last = centroids[centroids.length - 1];
+        let farthest = 0;
+        embeddings.forEach((vector, i) => {
+            nearest[i] = Math.max(nearest[i], cosineSimilarity(vector, last));
+            if (nearest[i] < nearest[farthest]) farthest = i;
+        });
+        if (nearest[farthest] >= 1 - 1e-12) break;
+        centroids.push(embeddings[farthest]);
+        nearest[farthest] = 1;
     }
 
     // Iterate
     for (let iter = 0; iter < 10; iter++) {
-        // Assign to nearest centroid
+        let changed = false;
         for (let i = 0; i < embeddings.length; i++) {
-            let maxSim = -1;
+            let maxSim = -Infinity;
             let bestCluster = 0;
-            for (let c = 0; c < actualK; c++) {
+            for (let c = 0; c < centroids.length; c++) {
                 const sim = cosineSimilarity(embeddings[i], centroids[c]);
                 if (sim > maxSim) {
                     maxSim = sim;
                     bestCluster = c;
                 }
             }
+            if (assignments[i] !== bestCluster) changed = true;
             assignments[i] = bestCluster;
         }
 
+        if (!changed) break;
+
         // Update centroids
-        for (let c = 0; c < actualK; c++) {
+        for (let c = 0; c < centroids.length; c++) {
             const clusterEmbeddings = embeddings.filter((_, i) => assignments[i] === c);
             if (clusterEmbeddings.length > 0) {
-                centroids[c] = new Array(64).fill(0);
+                centroids[c] = new Array(embeddings[0].length).fill(0);
                 clusterEmbeddings.forEach((e) => {
                     e.forEach((v, j) => (centroids[c][j] += v));
                 });
@@ -149,8 +204,8 @@ export function clusterNotes(notes: Note[], k: number = 3): Cluster[] {
 
     // Create clusters
     const clusters: Cluster[] = [];
-    for (let c = 0; c < actualK; c++) {
-        const noteIds = notesWithEmbeddings
+    for (let c = 0; c < centroids.length; c++) {
+        const noteIds = notes
             .filter((_, i) => assignments[i] === c)
             .map((n) => n.id);
         if (noteIds.length > 0) {
@@ -173,14 +228,11 @@ export function findSimilarNotes(
     allNotes: Note[],
     limit: number = 5
 ): Note[] {
-    if (!targetNote.embedding) return [];
-    return allNotes
-        .filter((n) => n.id !== targetNote.id && n.embedding)
-        .map((n) => ({
-            note: n,
-            similarity: cosineSimilarity(targetNote.embedding!, n.embedding!),
-        }))
+    const candidates = allNotes.filter(n => n.id !== targetNote.id);
+    const [target, ...vectors] = comparableVectors([targetNote, ...candidates]);
+    return candidates
+        .map((note, i) => ({ note, similarity: cosineSimilarity(target, vectors[i]) }))
         .sort((a, b) => b.similarity - a.similarity)
-        .slice(0, limit)
-        .map((item) => item.note);
+        .slice(0, Math.max(0, limit))
+        .map(item => item.note);
 }
