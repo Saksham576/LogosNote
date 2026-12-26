@@ -1,19 +1,23 @@
 "use client";
 
-import { useState } from "react";
-import type { Settings, AIProvider } from "@/lib/settings";
+import { useEffect, useRef, useState } from "react";
+import { checkAIStatus, type Settings, type AIProvider } from "@/lib/settings";
+import { normalizeBaseUrl } from "@/lib/client";
 import type { Translations, Locale } from "@/lib/i18n";
 
 interface SettingsModalProps {
     isOpen: boolean;
     onClose: () => void;
     settings: Settings;
-    onSave: (settings: Settings) => void;
+    onSave: (settings: Settings) => void | boolean;
     t: Translations;
 }
 
-export default function SettingsModal({
-    isOpen,
+export default function SettingsModal(props: SettingsModalProps) {
+    return props.isOpen ? <SettingsForm {...props} /> : null;
+}
+
+function SettingsForm({
     onClose,
     settings,
     onSave,
@@ -22,33 +26,45 @@ export default function SettingsModal({
     const [localSettings, setLocalSettings] = useState<Settings>(settings);
     const [testStatus, setTestStatus] = useState<"idle" | "testing" | "success" | "failed">("idle");
 
-    if (!isOpen) return null;
+    const [error, setError] = useState("");
+    const controller = useRef<AbortController | null>(null);
+    const timer = useRef<number | undefined>(undefined);
+
+    const cancelTest = () => {
+        controller.current?.abort();
+        window.clearTimeout(timer.current);
+    };
+    useEffect(() => cancelTest, []);
 
     const handleSave = () => {
-        onSave(localSettings);
-        onClose();
+        const next = { ...localSettings };
+        if (next.aiProvider === "ollama") {
+            try {
+                next.ollama = { ...next.ollama, url: normalizeBaseUrl(next.ollama.url) };
+            } catch {
+                setError(t.ollamaUrl + " · " + t.connectionFailed);
+                return;
+            }
+        }
+        if (onSave(next) === false) setError(t.saveFailed);
+        else onClose();
     };
 
     const handleTest = async () => {
+        cancelTest();
+        setError("");
+        const request = new AbortController();
+        controller.current = request;
         setTestStatus("testing");
-        try {
-            if (localSettings.aiProvider === "ollama") {
-                const res = await fetch(`${localSettings.ollama.url}/api/tags`);
-                setTestStatus(res.ok ? "success" : "failed");
-            } else if (localSettings.aiProvider === "openai") {
-                setTestStatus(localSettings.openai.apiKey ? "success" : "failed");
-            } else {
-                setTestStatus("idle");
-            }
-        } catch {
-            setTestStatus("failed");
-        }
-        setTimeout(() => setTestStatus("idle"), 2000);
+        const ok = await checkAIStatus(localSettings, request.signal);
+        if (request.signal.aborted) return;
+        setTestStatus(ok ? "success" : "failed");
+        timer.current = window.setTimeout(() => setTestStatus("idle"), 2000);
     };
 
     return (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm">
-            <div className="w-full max-w-lg rounded-xl border border-border bg-background p-6 shadow-xl">
+            <div role="dialog" onChange={() => { cancelTest(); setTestStatus("idle"); }} className="w-full max-w-lg rounded-xl border border-border bg-background p-6 shadow-xl">
                 {/* Header */}
                 <div className="mb-6 flex items-center justify-between">
                     <h2 className="text-xl font-semibold">{t.settingsTitle}</h2>
@@ -90,9 +106,11 @@ export default function SettingsModal({
                         {(["ollama", "openai", "none"] as AIProvider[]).map((provider) => (
                             <button
                                 key={provider}
-                                onClick={() =>
-                                    setLocalSettings((s) => ({ ...s, aiProvider: provider }))
-                                }
+                                onClick={() => {
+                                    cancelTest();
+                                    setTestStatus("idle");
+                                    setLocalSettings(s => ({ ...s, aiProvider: provider }));
+                                }}
                                 className={`rounded-lg px-4 py-2 text-sm font-medium transition-colors ${localSettings.aiProvider === provider
                                         ? "bg-foreground text-background"
                                         : "border border-border hover:bg-hover"
@@ -102,7 +120,7 @@ export default function SettingsModal({
                                     ? "Ollama"
                                     : provider === "openai"
                                         ? "OpenAI"
-                                        : localSettings.locale === "zh" ? "关闭" : "Off"}
+                                        : localSettings.locale === "zh" ? "停用 AI" : "Off"}
                             </button>
                         ))}
                     </div>
@@ -188,6 +206,7 @@ export default function SettingsModal({
                     </div>
                 )}
 
+                {error && <p role="alert" className="mb-3 text-red-600">{error}</p>}
                 {/* Actions */}
                 <div className="flex items-center justify-between">
                     <button

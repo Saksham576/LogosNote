@@ -1,21 +1,22 @@
 "use client";
 
-import { useState, useRef, useEffect, useCallback } from "react";
-import { loadSettings, saveSettings, generateTitle, checkAIStatus, type Settings } from "@/lib/settings";
+import { useState, useRef, useEffect, useCallback, useMemo, useSyncExternalStore } from "react";
+import Image from "next/image";
+import { generateId } from "@/lib/storage";
+import { readMedia, imageTypes, MediaTooLargeError, sanitizeMediaUrl } from "@/lib/media";
+import { SETTINGS_KEY, loadSettings, saveSettings, generateTitle, checkAIStatus, type Settings } from "@/lib/settings";
 import { getTranslations, type Translations, type Locale } from "@/lib/i18n";
 import {
   type Note,
-  type Cluster,
-  loadNotes,
-  saveNotes,
-  loadClusters,
+  NOTES_KEY,
+  readNotes,
+  resetCorruptNotes,
+  updateNotes,
   saveClusters,
-  simpleEmbedding,
   clusterNotes,
-  cosineSimilarity,
 } from "@/lib/notes";
-import { generateEmbedding, askMyBrain, describeImage } from "@/lib/ai";
-import { semanticSearch, type SearchResult } from "@/lib/search";
+import { embeddingSpace, generateEmbedding, askMyBrain, describeImage } from "@/lib/ai";
+import { semanticSearch, relevantNotes } from "@/lib/search";
 import SettingsModal from "@/components/SettingsModal";
 
 type ViewMode = "timeline" | "clusters" | "ask" | "search";
@@ -35,7 +36,7 @@ function groupNotesByDate(notes: Note[], locale: Locale) {
   return groups;
 }
 
-function formatRelativeTime(dateStr: string, t: Translations): string {
+function formatRelativeTime(dateStr: string, t: Translations, locale: Locale): string {
   const date = new Date(dateStr);
   const now = new Date();
   const diffMs = now.getTime() - date.getTime();
@@ -45,16 +46,67 @@ function formatRelativeTime(dateStr: string, t: Translations): string {
   if (diffMins < 1) return t.justNow;
   if (diffMins < 60) return t.minutesAgo(diffMins);
   if (diffHours < 24) return t.hoursAgo(diffHours);
-  return date.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" });
+  return date.toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" });
 }
 
+// Defer browser storage access until hydration of the static export.
+const subscribe = () => () => {};
 export default function Home() {
-  const [notes, setNotes] = useState<Note[]>([]);
-  const [clusters, setClusters] = useState<Cluster[]>([]);
+  const hydrated = useSyncExternalStore(subscribe, () => true, () => false);
+  return hydrated ? <Notebook /> : null;
+}
+
+function NotesRecovery({ raw, t, onReset }: { raw: string; t: Translations; onReset: () => void }) {
+  const download = useRef<HTMLAnchorElement>(null);
+  const [confirming, setConfirming] = useState<string | null>(null);
+  useEffect(() => {
+    const link = download.current;
+    if (!link) return;
+    try {
+      const url = URL.createObjectURL(new Blob([raw], { type: "text/plain;charset=utf-8" }));
+      link.href = url;
+      return () => URL.revokeObjectURL(url);
+    } catch {
+      // The raw text remains available for copying in restricted webviews.
+      link.removeAttribute("href");
+    }
+  }, [raw]);
+
+  return (
+    <section className="mb-4 rounded-lg border border-red-500 p-4 text-sm">
+      <p role="alert" className="text-red-600">{t.notesCorrupt}</p>
+      <a ref={download} download="logosnote-recovery.txt" className="underline [&:not([href])]:hidden">{t.downloadRaw}</a>
+      <details className="my-2">
+        <summary>{t.copyRaw}</summary>
+        <textarea readOnly aria-label={t.copyRaw} className="w-full" value={raw} onFocus={e => e.target.select()} />
+      </details>
+      {confirming === raw ? (
+        <>
+          <p>{t.resetWarning}</p>
+          <button className="mr-4 text-red-600" onClick={() => {
+            setConfirming(null);
+            onReset();
+          }}>{t.confirmReset}</button>
+          <button onClick={() => setConfirming(null)}>{t.cancel}</button>
+        </>
+      ) : (
+        <button className="text-red-600" onClick={() => setConfirming(raw)}>{t.resetNotes}</button>
+      )}
+    </section>
+  );
+}
+
+function Notebook() {
+  const [snapshot, setSnapshot] = useState(readNotes);
+  const { notes } = snapshot;
+  const [settings, setSettings] = useState(loadSettings);
+  const t = getTranslations(settings.locale);
+  const [error, setError] = useState("");
+  const [deleted, setDeleted] = useState<Note | null>(null);
+  const [status, setStatus] = useState<{ settings: Settings; online: boolean }>();
+  const aiStatus = status?.settings !== settings ? "checking" : status.online ? "online" : "offline";
   const [inputValue, setInputValue] = useState("");
   const [isProcessing, setIsProcessing] = useState(false);
-  const [aiStatus, setAiStatus] = useState<"checking" | "online" | "offline">("checking");
-  const [settings, setSettings] = useState<Settings | null>(null);
   const [showSettings, setShowSettings] = useState(false);
   const [viewMode, setViewMode] = useState<ViewMode>("timeline");
   const [isRecording, setIsRecording] = useState(false);
@@ -62,34 +114,49 @@ export default function Home() {
   const [askAnswer, setAskAnswer] = useState("");
   const [isAsking, setIsAsking] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
-  const [searchResults, setSearchResults] = useState<SearchResult[]>([]);
+  const searchResults = useMemo(() => semanticSearch(searchQuery, notes), [searchQuery, notes]);
+  const clusters = useMemo(() => notes.length < 3 ? [] :
+    clusterNotes(notes, Math.min(5, Math.ceil(notes.length / 3))), [notes]);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
-  const audioChunksRef = useRef<Blob[]>([]);
+  const recordingPending = useRef(false);
+  const mounted = useRef(false);
 
-  // Load on mount
   useEffect(() => {
-    const s = loadSettings();
-    setSettings(s);
-    setNotes(loadNotes());
-    setClusters(loadClusters());
-    checkAIStatus(s).then((ok) => setAiStatus(ok ? "online" : "offline"));
+    mounted.current = true;
+    if (new URLSearchParams(location.search).get("action") === "new") textareaRef.current?.focus();
+    const sync = (event: StorageEvent) => {
+      if (event.key === NOTES_KEY || event.key === null) {
+        setSnapshot(readNotes());
+        setError("");
+      }
+      if (event.key === SETTINGS_KEY || event.key === null) setSettings(loadSettings());
+    };
+    window.addEventListener("storage", sync);
+    return () => {
+      mounted.current = false;
+      window.removeEventListener("storage", sync);
+      const recorder = mediaRecorderRef.current;
+      if (recorder) {
+        recorder.onstop = recorder.onerror = null;
+        recorder.stream.getTracks().forEach(track => track.stop());
+      }
+    };
   }, []);
 
-  // Update clusters when notes change
   useEffect(() => {
-    if (notes.length >= 3) {
-      const newClusters = clusterNotes(notes, Math.min(5, Math.ceil(notes.length / 3)));
-      setClusters(newClusters);
-      saveClusters(newClusters);
-    }
-  }, [notes]);
+    // This cache is disposable. The view always derives groups from the notes.
+    if (snapshot.status === "ok") saveClusters(clusters);
+  }, [clusters, snapshot.status]);
 
   useEffect(() => {
-    if (settings) {
-      checkAIStatus(settings).then((ok) => setAiStatus(ok ? "online" : "offline"));
-    }
+    document.documentElement.lang = settings.locale === "zh" ? "zh-CN" : "en";
+    const controller = new AbortController();
+    checkAIStatus(settings, controller.signal).then(online => {
+      if (!controller.signal.aborted) setStatus({ settings, online });
+    });
+    return () => controller.abort();
   }, [settings]);
 
   useEffect(() => {
@@ -99,172 +166,184 @@ export default function Home() {
     }
   }, [inputValue]);
 
-  const handleSettingsSave = useCallback((newSettings: Settings) => {
-    setSettings(newSettings);
-    saveSettings(newSettings);
-  }, []);
+  const handleSettingsSave = (next: Settings) => {
+    if (!saveSettings(next)) return false;
+    setSettings(next);
+    return true;
+  };
 
-  const createNote = useCallback(
-    async (content: string, type: Note["type"] = "text", imageUrl?: string) => {
-      if (!content.trim() || !settings) return;
+  const commitNotes = useCallback((change: (current: Note[]) => Note[]) => {
+    const next = updateNotes(change);
+    if (!next) {
+      const latest = readNotes();
+      setSnapshot(latest);
+      setError(latest.status === "ok" ? t.saveFailed : "");
+      return false;
+    }
+    setSnapshot({ status: "ok", notes: next });
+    return true;
+  }, [t]);
 
-      const newNote: Note = {
-        id: crypto.randomUUID(),
-        content: content.trim(),
-        title: null,
-        createdAt: new Date().toISOString(),
-        type,
-        imageUrl,
-      };
+  const createNote = useCallback((content: string, type: Note["type"] = "text", imageUrl?: string) => {
+    const note: Note = {
+      id: generateId(), content: content.trim(), title: null,
+      createdAt: new Date().toISOString(), type, imageUrl,
+    };
+    if (!note.content || !commitNotes(current => [note, ...current])) return false;
 
-      // Generate embedding
-      const embedding =
-        (await generateEmbedding(content, settings)) || simpleEmbedding(content);
-      newNote.embedding = embedding;
+    // Persist the original immediately. Late enrichment may only patch this record.
+    async function enrich() {
+      const text = type === "image" && imageUrl ? await describeImage(imageUrl, settings) : note.content;
+      const [title, embedding] = await Promise.all([
+        generateTitle(text, settings), generateEmbedding(text, settings),
+      ]);
+      commitNotes(current => {
+        const index = current.findIndex(n => n.id === note.id && n.content === note.content);
+        if (index < 0) return current;
+        const next = current.slice();
+        next[index] = {
+          ...next[index], content: text, title,
+          ...(embedding && { embedding, embeddingSpace: embeddingSpace(settings) }),
+        };
+        return next;
+      });
+    }
+    void enrich().catch(() => setError(t.saveFailed));
+    return true;
+  }, [commitNotes, settings, t]);
 
-      const updatedNotes = [newNote, ...notes];
-      setNotes(updatedNotes);
-      saveNotes(updatedNotes);
-
-      // Generate title
-      try {
-        const title = await generateTitle(content, settings);
-        const notesWithTitle = updatedNotes.map((n) =>
-          n.id === newNote.id ? { ...n, title } : n
-        );
-        setNotes(notesWithTitle);
-        saveNotes(notesWithTitle);
-      } catch (error) {
-        console.error("Failed to generate title:", error);
-      }
-    },
-    [notes, settings]
-  );
-
-  const handleSubmit = useCallback(async () => {
+  const handleSubmit = () => {
     if (!inputValue.trim() || isProcessing) return;
-    setIsProcessing(true);
-    await createNote(inputValue, "text");
-    setInputValue("");
-    setIsProcessing(false);
-  }, [inputValue, isProcessing, createNote]);
-
-  const handleKeyDown = useCallback(
-    (e: React.KeyboardEvent) => {
-      if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
-        e.preventDefault();
-        handleSubmit();
-      }
-    },
-    [handleSubmit]
-  );
-
-  const handleDelete = useCallback(
-    (id: string) => {
-      const updatedNotes = notes.filter((n) => n.id !== id);
-      setNotes(updatedNotes);
-      saveNotes(updatedNotes);
-    },
-    [notes]
-  );
-
-  // Voice recording - offline mode with audio saving
-  const startRecording = useCallback(async () => {
+    setError("");
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const mediaRecorder = new MediaRecorder(stream, { mimeType: 'audio/webm' });
-      mediaRecorderRef.current = mediaRecorder;
-      audioChunksRef.current = [];
+      if (createNote(inputValue)) setInputValue("");
+    } catch {
+      setError(t.saveFailed);
+    }
+  };
 
-      mediaRecorder.ondataavailable = (e) => {
-        if (e.data.size > 0) {
-          audioChunksRef.current.push(e.data);
+  const handleKeyDown = (e: React.KeyboardEvent) => {
+    if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+      e.preventDefault();
+      handleSubmit();
+    }
+  };
+
+  const handleDelete = (id: string) => {
+    setError("");
+    const removed = notes.find(n => n.id === id);
+    if (removed && commitNotes(current => current.filter(n => n.id !== id))) setDeleted(removed);
+  };
+
+  const undoDelete = () => {
+    if (!deleted) return;
+    setError("");
+    if (commitNotes(current => current.some(n => n.id === deleted.id) ? current :
+      [...current, deleted].sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)))) {
+      setDeleted(null);
+    }
+  };
+
+  const latestCreate = useRef(createNote);
+  useEffect(() => {
+    latestCreate.current = createNote;
+  }, [createNote]);
+
+  const startRecording = async () => {
+    if (recordingPending.current || mediaRecorderRef.current) return;
+    setError("");
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
+      setError(t.recordingFailed);
+      return;
+    }
+    recordingPending.current = true;
+    let stream: MediaStream | undefined;
+    const release = () => {
+      stream?.getTracks().forEach(track => track.stop());
+      mediaRecorderRef.current = null;
+      if (mounted.current) setIsRecording(false);
+    };
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (!mounted.current) return release();
+      const mimeType = ["audio/webm", "audio/mp4", "audio/ogg"].find(mime =>
+        MediaRecorder.isTypeSupported?.(mime));
+      const recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
+      const chunks: Blob[] = [];
+      recorder.ondataavailable = e => {
+        if (e.data.size) chunks.push(e.data);
+      };
+      recorder.onerror = () => {
+        recorder.onstop = null;
+        release();
+        setError(t.recordingFailed);
+      };
+      recorder.onstop = async () => {
+        release();
+        try {
+          const type = (recorder.mimeType || chunks[0]?.type || mimeType || "").split(";")[0];
+          const url = await readMedia(new Blob(chunks, { type }), "voice");
+          const timestamp = new Date().toLocaleTimeString(settings.locale, { hour: "2-digit", minute: "2-digit" });
+          const label = settings.locale === "zh" ? "语音备忘录" : "Voice memo";
+          latestCreate.current(`🎤 ${label} (${timestamp})`, "voice", url);
+        } catch (cause) {
+          setError(cause instanceof MediaTooLargeError ? t.mediaTooLarge : t.mediaFailed);
         }
       };
-
-      mediaRecorder.onstop = async () => {
-        stream.getTracks().forEach((t) => t.stop());
-
-        // Create audio blob and convert to base64
-        const audioBlob = new Blob(audioChunksRef.current, { type: 'audio/webm' });
-        const reader = new FileReader();
-        reader.onload = async () => {
-          const audioUrl = reader.result as string;
-          const timestamp = new Date().toLocaleTimeString(
-            settings?.locale === "zh" ? "zh-CN" : "en-US",
-            { hour: "2-digit", minute: "2-digit" }
-          );
-          const content = settings?.locale === "zh"
-            ? `🎤 语音备忘录 (${timestamp})`
-            : `🎤 Voice memo (${timestamp})`;
-          await createNote(content, "voice", audioUrl);
-        };
-        reader.readAsDataURL(audioBlob);
-      };
-
-      mediaRecorder.start();
+      mediaRecorderRef.current = recorder;
+      recorder.start();
       setIsRecording(true);
-    } catch (error) {
-      console.error("Failed to start recording:", error);
-      alert(settings?.locale === "zh" ? "请允许麦克风权限" : "Please allow microphone permission");
+    } catch {
+      release();
+      setError(t.recordingFailed);
+    } finally {
+      recordingPending.current = false;
     }
-  }, [createNote, settings?.locale]);
+  };
 
-  const stopRecording = useCallback(() => {
-    if (mediaRecorderRef.current && mediaRecorderRef.current.state === "recording") {
-      mediaRecorderRef.current.stop();
+  const stopRecording = () => {
+    const recorder = mediaRecorderRef.current;
+    if (recorder?.state !== "recording") return;
+    try {
+      recorder.stop();
+    } catch {
+      recorder.onstop = null;
+      recorder.stream.getTracks().forEach(track => track.stop());
+      mediaRecorderRef.current = null;
       setIsRecording(false);
+      setError(t.recordingFailed);
     }
-  }, []);
+  };
 
-  // Image upload
-  const handleImageUpload = useCallback(
-    async (e: React.ChangeEvent<HTMLInputElement>) => {
-      const file = e.target.files?.[0];
-      if (!file || !settings) return;
+  const handleImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file || isProcessing) return;
+    setError("");
+    setIsProcessing(true);
+    try {
+      if (!imageTypes.includes(file.type)) throw new Error("Invalid image type");
+      const url = await readMedia(file, "image");
+      latestCreate.current("[图片]", "image", url);
+    } catch (cause) {
+      setError(cause instanceof MediaTooLargeError ? t.mediaTooLarge : t.mediaFailed);
+    } finally {
+      setIsProcessing(false);
+    }
+  };
 
-      setIsProcessing(true);
-      const reader = new FileReader();
-      reader.onload = async () => {
-        const base64 = (reader.result as string).split(",")[1];
-        const imageUrl = reader.result as string;
-        const description = await describeImage(base64, settings);
-        await createNote(description, "image", imageUrl);
-        setIsProcessing(false);
-      };
-      reader.readAsDataURL(file);
-      e.target.value = "";
-    },
-    [settings, createNote]
-  );
-
-  // Ask My Brain
-  const handleAsk = useCallback(async () => {
-    if (!askQuestion.trim() || !settings || isAsking) return;
-
+  const handleAsk = async () => {
+    if (!askQuestion.trim() || isAsking) return;
     setIsAsking(true);
     setAskAnswer("");
+    try {
+      const context = await relevantNotes(askQuestion, notes, settings);
+      setAskAnswer(await askMyBrain(askQuestion, context, settings));
+    } finally {
+      setIsAsking(false);
+    }
+  };
 
-    // Find relevant notes using embedding similarity
-    const questionEmbedding = simpleEmbedding(askQuestion);
-    const relevantNotes = notes
-      .filter((n) => n.embedding)
-      .map((n) => ({
-        note: n,
-        similarity: cosineSimilarity(questionEmbedding, n.embedding!),
-      }))
-      .sort((a, b) => b.similarity - a.similarity)
-      .slice(0, 5)
-      .map((item) => item.note);
-
-    const answer = await askMyBrain(askQuestion, relevantNotes, settings);
-    setAskAnswer(answer);
-    setIsAsking(false);
-  }, [askQuestion, settings, notes, isAsking]);
-
-  if (!settings) return null;
-
-  const t = getTranslations(settings.locale);
   const groupedNotes = groupNotesByDate(notes, settings.locale);
 
   return (
@@ -280,10 +359,10 @@ export default function Home() {
               <span
                 className={`text-xs px-2 py-0.5 rounded-full ${aiStatus === "online"
                   ? "bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-400"
-                  : "bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-400"
+                  : aiStatus === "checking" ? "text-secondary" : "bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-400"
                   }`}
               >
-                {aiStatus === "online" ? t.aiOnline : t.aiOffline}
+                {aiStatus === "online" ? t.aiOnline : aiStatus === "checking" ? t.checking : t.aiOffline}
               </span>
               <span className="text-sm text-secondary">{t.noteCount(notes.length)}</span>
               <button
@@ -321,6 +400,20 @@ export default function Home() {
       </header>
 
       <main className="mx-auto max-w-3xl px-4 py-8">
+        {snapshot.status === "unavailable" && <p role="alert" className="mb-3 text-red-600">{t.notesUnavailable}</p>}
+        {snapshot.status === "corrupt" && (
+          <NotesRecovery raw={snapshot.raw} t={t} onReset={() => {
+            const reset = resetCorruptNotes(snapshot.raw);
+            setSnapshot(readNotes());
+            setError(reset ? "" : t.resetFailed);
+          }} />
+        )}
+        {error && <p role="alert" className="mb-3 text-red-600">{error}</p>}
+        {deleted && (
+          <button onClick={undoDelete} className="mb-3 text-sm text-accent">
+            {settings.locale === "zh" ? "撤销删除" : "Undo delete"}
+          </button>
+        )}
         {/* Quick Capture */}
         {viewMode !== "ask" && (
           <div className="mb-8">
@@ -349,6 +442,7 @@ export default function Home() {
                   </button>
                   {/* Image Button */}
                   <button
+                    disabled={isProcessing}
                     onClick={() => fileInputRef.current?.click()}
                     className="rounded-lg p-2 text-secondary hover:bg-hover"
                     title={settings.locale === "zh" ? "图片输入" : "Image"}
@@ -358,7 +452,7 @@ export default function Home() {
                   <input
                     ref={fileInputRef}
                     type="file"
-                    accept="image/*"
+                    accept={imageTypes.join(",")}
                     onChange={handleImageUpload}
                     className="hidden"
                   />
@@ -416,7 +510,7 @@ export default function Home() {
         )}
 
         {/* Timeline View */}
-        {viewMode === "timeline" && (
+        {viewMode === "timeline" && snapshot.status === "ok" && (
           <div className="space-y-8">
             {Object.keys(groupedNotes).length === 0 ? (
               <div className="py-16 text-center">
@@ -433,6 +527,7 @@ export default function Home() {
                         key={note.id}
                         note={note}
                         t={t}
+                        locale={settings.locale}
                         onDelete={handleDelete}
                       />
                     ))}
@@ -467,6 +562,7 @@ export default function Home() {
                           key={note.id}
                           note={note}
                           t={t}
+                          locale={settings.locale}
                           onDelete={handleDelete}
                         />
                       );
@@ -485,14 +581,7 @@ export default function Home() {
               <input
                 type="text"
                 value={searchQuery}
-                onChange={(e) => {
-                  setSearchQuery(e.target.value);
-                  if (e.target.value.trim()) {
-                    setSearchResults(semanticSearch(e.target.value, notes));
-                  } else {
-                    setSearchResults([]);
-                  }
-                }}
+                onChange={e => setSearchQuery(e.target.value)}
                 placeholder={settings.locale === "zh" ? "搜索笔记..." : "Search notes..."}
                 className="w-full bg-transparent text-base outline-none placeholder:text-secondary/50"
               />
@@ -549,25 +638,31 @@ export default function Home() {
 
 function NoteCard({
   note,
+  locale,
   t,
   onDelete,
 }: {
   note: Note;
+  locale: Locale;
   t: Translations;
   onDelete: (id: string) => void;
 }) {
+  const mediaUrl = sanitizeMediaUrl(note.imageUrl, note.type);
   return (
     <article className="group rounded-lg border border-border bg-background p-4 transition-colors hover:border-secondary/30 hover:bg-hover">
-      {note.type === "image" && note.imageUrl && (
-        <img
-          src={note.imageUrl}
+      {note.type === "image" && mediaUrl && (
+        <Image
+          unoptimized
+          width={768}
+          height={192}
+          src={mediaUrl}
           alt="Note image"
-          className="mb-3 max-h-48 rounded-lg object-cover"
+          className="mb-3 max-h-48 w-auto rounded-lg object-contain"
         />
       )}
-      {note.type === "voice" && note.imageUrl && (
+      {note.type === "voice" && mediaUrl && (
         <audio
-          src={note.imageUrl}
+          src={mediaUrl}
           controls
           className="mb-3 w-full"
         />
@@ -580,11 +675,11 @@ function NoteCard({
         <div className="flex items-center gap-2">
           {note.type === "voice" && <span>🎤</span>}
           {note.type === "image" && <span>🖼️</span>}
-          <time>{formatRelativeTime(note.createdAt, t)}</time>
+          <time>{formatRelativeTime(note.createdAt, t, locale)}</time>
         </div>
         <button
           onClick={() => onDelete(note.id)}
-          className="opacity-0 group-hover:opacity-100 transition-opacity text-red-500 hover:text-red-600"
+          className="text-red-500 hover:text-red-600"
         >
           {t.delete}
         </button>
