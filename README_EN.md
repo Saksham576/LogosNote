@@ -37,7 +37,7 @@
 
 ### 📝 Multi-Modal Input
 - **Text** — Minimal input, `⌘+Enter` to save
-- **Voice** — 🎤 One-click voice-to-text
+- **Voice** — 🎤 Record and save voice memos
 - **Image** — 🖼️ AI auto-describes images
 
 ### 🤖 AI-Powered
@@ -52,25 +52,25 @@
 | Browse by date | AI clustering | TF-IDF semantic | RAG retrieval |
 
 ### ⚙️ Advanced Features
-- 🔄 **Multi-Device Sync** — CRDT (Yjs + IndexedDB)
+- 🔄 **Local sync** — Same-origin tabs receive updates. The Yjs + IndexedDB module is not connected to the UI.
 - 📱 **PWA Support** — Installable, works offline
 - 🔍 **Vector Search** — TF-IDF semantic search
-- 🧩 **Plugin System** — Extensible hook architecture
+- 🧩 **Plugin System** — Hooks are available as a library only.
 
 ---
 
 ## 📦 Quick Start
 
 ### Prerequisites
-- Node.js 18+
+- Node.js 22.22.2+ / 24.15.0+
 - [Ollama](https://ollama.ai/) (recommended for local AI)
 
 ### Install & Run
 
 ```bash
 git clone https://github.com/yourname/logosnote.git
-cd logosnote/apps/web
-npm install
+cd logosnote
+npm ci
 npm run dev
 ```
 
@@ -84,10 +84,12 @@ ollama serve
 ollama pull qwen2.5:3b
 ```
 
+The Tauri desktop app supports local Ollama on any port at `localhost` or `127.0.0.1` and the official OpenAI API. For custom domains or LAN Ollama hosts, use the web app and ensure the browser allows cross-origin requests.
+
 ### Build Desktop App
 
 ```bash
-npm run tauri:build
+npm run tauri:build --workspace web
 ```
 
 ---

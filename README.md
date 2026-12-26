@@ -37,7 +37,7 @@
 
 ### 📝 多模态输入
 - **文字** — 极简输入框，`⌘+Enter` 快捷保存
-- **语音** — 🎤 一键录音转文字
+- **语音** — 🎤 一键录制并保存语音备忘录
 - **图片** — 🖼️ AI 自动识别描述
 
 ### 🤖 AI 加持
@@ -52,25 +52,25 @@
 | 按日期浏览 | AI 自动聚类 | TF-IDF 语义 | RAG 检索增强 |
 
 ### ⚙️ 高级特性
-- 🔄 **多设备同步** — CRDT (Yjs + IndexedDB)
+- 🔄 **本地同步** — 支持同源标签页更新。Yjs + IndexedDB 模块尚未接入页面。
 - � **PWA 支持** — 可安装到桌面，离线可用
 - 🔍 **向量搜索** — TF-IDF 语义搜索
-- 🧩 **插件系统** — 可扩展的钩子架构
+- 🧩 **插件系统** — 提供钩子库，尚未接入页面。
 
 ---
 
 ## 📦 快速开始
 
 ### 前置条件
-- Node.js 18+
+- Node.js 22.22.2+ / 24.15.0+
 - [Ollama](https://ollama.ai/) (推荐，用于本地 AI)
 
 ### 安装运行
 
 ```bash
 git clone https://github.com/yourname/logosnote.git
-cd logosnote/apps/web
-npm install
+cd logosnote
+npm ci
 npm run dev
 ```
 
@@ -84,6 +84,8 @@ ollama serve
 ollama pull qwen2.5:3b
 ```
 
+Tauri 桌面版仅允许通过 `localhost` 或 `127.0.0.1` 的任意端口连接本机 Ollama，也支持 OpenAI 官方 API。要使用自定义域名或局域网 Ollama 地址，请使用网页版，并确保浏览器允许跨域请求。
+
 ### 📱 手机局域网访问 (PWA)
 
 1. 确保手机和电脑在同一 WiFi
@@ -91,7 +93,7 @@ ollama pull qwen2.5:3b
 3. 运行服务：
    ```bash
    npm run build
-   npm run start:lan
+   npm run start:lan --workspace web
    ```
 4. 手机访问 `http://电脑IP:3000`
 5. iOS Safari: 点击分享 -> "添加到主屏幕"
@@ -99,7 +101,7 @@ ollama pull qwen2.5:3b
 ### 构建桌面应用
 
 ```bash
-npm run tauri:build
+npm run tauri:build --workspace web
 ```
 
 ---
